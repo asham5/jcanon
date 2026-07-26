@@ -7,9 +7,14 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
+	"strings"
 )
 
+const maxScale = 10000
+
 var ErrTrailing = errors.New("trailing data after JSON value")
+var ErrNumber = errors.New("invalid JSON number")
 
 func Canonicalize(data []byte) ([]byte, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -57,7 +62,11 @@ func writeValue(out *bytes.Buffer, value any) error {
 		}
 		out.Write(encoded)
 	case json.Number:
-		out.WriteString(string(v))
+		normalized, err := NormalizeNumber(string(v))
+		if err != nil {
+			return err
+		}
+		out.WriteString(normalized)
 	case []any:
 		out.WriteByte('[')
 		for i, item := range v {
@@ -95,4 +104,79 @@ func writeValue(out *bytes.Buffer, value any) error {
 		return fmt.Errorf("unsupported value type %T", value)
 	}
 	return nil
+}
+
+func NormalizeNumber(raw string) (string, error) {
+	if raw == "" {
+		return "", ErrNumber
+	}
+	s := raw
+	negative := false
+	if s[0] == '-' {
+		negative = true
+		s = s[1:]
+	} else if s[0] == '+' {
+		return "", fmt.Errorf("%w: leading plus", ErrNumber)
+	}
+	exponent := 0
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		expPart := s[i+1:]
+		parsed, err := strconv.Atoi(expPart)
+		if err != nil {
+			return "", fmt.Errorf("%w: bad exponent %q", ErrNumber, expPart)
+		}
+		exponent = parsed
+		s = s[:i]
+	}
+	integerPart := s
+	fractionPart := ""
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		integerPart = s[:i]
+		fractionPart = s[i+1:]
+		if fractionPart == "" {
+			return "", fmt.Errorf("%w: missing fractional digits", ErrNumber)
+		}
+	}
+	if integerPart == "" || !allDigits(integerPart) || !allDigits(fractionPart) {
+		return "", fmt.Errorf("%w: %q", ErrNumber, raw)
+	}
+	digits := strings.TrimLeft(integerPart+fractionPart, "0")
+	if digits == "" {
+		return "0", nil
+	}
+	scale64 := int64(len(fractionPart)) - int64(exponent)
+	for len(digits) > 1 && digits[len(digits)-1] == '0' {
+		digits = digits[:len(digits)-1]
+		scale64--
+	}
+	if scale64 > maxScale || scale64 < -maxScale {
+		return "", fmt.Errorf("%w: exponent out of range", ErrNumber)
+	}
+	scale := int(scale64)
+	var b strings.Builder
+	if negative {
+		b.WriteByte('-')
+	}
+	if scale <= 0 {
+		b.WriteString(digits)
+		b.WriteString(strings.Repeat("0", -scale))
+	} else if len(digits) > scale {
+		b.WriteString(digits[:len(digits)-scale])
+		b.WriteByte('.')
+		b.WriteString(digits[len(digits)-scale:])
+	} else {
+		b.WriteString("0.")
+		b.WriteString(strings.Repeat("0", scale-len(digits)))
+		b.WriteString(digits)
+	}
+	return b.String(), nil
+}
+
+func allDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
